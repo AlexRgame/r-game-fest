@@ -52,9 +52,13 @@ async function sha(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 }
 async function isAdmin(req, env) {
-  const key = req.headers.get("x-admin-key") || "";
-  if (!env.ADMIN_PASSWORD || !key) return false;
-  const [a, b] = await Promise.all([sha(key), sha(env.ADMIN_PASSWORD)]);
+  // The page sends the password URI-encoded, so any characters (Cyrillic, spaces) survive the header.
+  let key = req.headers.get("x-admin-key") || "";
+  try { key = decodeURIComponent(key); } catch {}
+  key = key.normalize("NFC").trim();
+  const secret = String(env.ADMIN_PASSWORD || "").normalize("NFC").trim();
+  if (!secret || !key) return false;
+  const [a, b] = await Promise.all([sha(key), sha(secret)]);
   return crypto.subtle.timingSafeEqual(a, b);
 }
 async function requireAdmin(req, env) {

@@ -1,0 +1,20 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+*.secret
+
+# API keys / credentials
+**/credentials.json
+**/service-account*.json
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.log
+
+# Node (in case tooling is added later)
+node_modules/

@@ -5,7 +5,7 @@
 // Secrets: ADMIN_PASSWORD (required), TG_BOT_TOKEN + TG_CHAT_ID (optional),
 // vars: NOTIFY_EMAIL_FROM + NOTIFY_EMAIL_TO (optional, need EMAIL binding).
 
-const AGES = ["6–8", "9–11", "12–14", "15–17", "Parent / 18+"];
+const AGES = ["6–8", "9–13"];
 const CONTENT_KEYS = ["banner", "bt", "logo", "tg", "start", "an", "abn", "intro", "events", "rules"];
 const MAX_TEAM = 4;
 const MAX_IMAGE = 3 * 1024 * 1024;

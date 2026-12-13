@@ -1,0 +1,360 @@
+// R GAME FEST — Cloudflare Worker: API + images. Static site files come from ./public.
+//
+// Bindings (wrangler.jsonc): DB (D1), IMAGES (R2), ASSETS (static files),
+// optional EMAIL (send_email).
+// Secrets: ADMIN_PASSWORD (required), TG_BOT_TOKEN + TG_CHAT_ID (optional),
+// vars: NOTIFY_EMAIL_FROM + NOTIFY_EMAIL_TO (optional, need EMAIL binding).
+
+const AGES = ["6–8", "9–11", "12–14", "15–17", "Parent / 18+"];
+const CONTENT_KEYS = ["banner", "bt", "logo", "tg", "start", "an", "abn", "intro", "events", "rules"];
+const MAX_TEAM = 4;
+const MAX_IMAGE = 3 * 1024 * 1024;
+const MAX_CONTENT = 200 * 1024;
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    try {
+      if (url.pathname.startsWith("/api/")) return await api(req, env, ctx, url);
+      if (url.pathname.startsWith("/img/") && req.method === "GET") return await image(env, url);
+      return env.ASSETS.fetch(req);
+    } catch (e) {
+      if (e instanceof HttpError) return json({ error: e.message }, e.status);
+      console.error(e);
+      return json({ error: "server_error" }, 500);
+    }
+  },
+};
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const fail = (status, msg) => { throw new HttpError(status, msg); };
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+async function body(req) {
+  const len = +req.headers.get("content-length") || 0;
+  if (len > MAX_IMAGE * 1.4) fail(413, "too_large");
+  try { return await req.json(); } catch { fail(400, "bad_json"); }
+}
+
+const str = (v, max) => String(v == null ? "" : v).trim().slice(0, max);
+
+// ---------- auth ----------
+
+async function sha(s) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+}
+async function isAdmin(req, env) {
+  const key = req.headers.get("x-admin-key") || "";
+  if (!env.ADMIN_PASSWORD || !key) return false;
+  const [a, b] = await Promise.all([sha(key), sha(env.ADMIN_PASSWORD)]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+async function requireAdmin(req, env) {
+  if (!(await isAdmin(req, env))) fail(401, "admin_only");
+}
+async function playerByToken(env, token) {
+  if (!token) return null;
+  return env.DB.prepare("SELECT * FROM players WHERE token = ?").bind(token).first();
+}
+async function requirePlayer(req, env) {
+  const p = await playerByToken(env, req.headers.get("x-player-token"));
+  if (!p) fail(401, "not_registered");
+  return p;
+}
+
+// ---------- state ----------
+
+async function state(env, admin) {
+  const [pl, tm, ct] = await env.DB.batch([
+    env.DB.prepare("SELECT * FROM players ORDER BY id"),
+    env.DB.prepare("SELECT * FROM teams ORDER BY id"),
+    env.DB.prepare("SELECT key, value FROM content"),
+  ]);
+  const players = pl.results;
+  const teams = tm.results.map((t) => {
+    const members = players
+      .filter((p) => p.team_id === t.id)
+      .sort((a, b) => (b.id === t.cap) - (a.id === t.cap) || String(a.joined_at).localeCompare(String(b.joined_at)) || a.id - b.id)
+      .map((p) => p.id);
+    return { id: t.id, name: t.name, cap: t.cap, code: t.code, m: members };
+  });
+  const content = {};
+  for (const r of ct.results) {
+    try { content[r.key] = JSON.parse(r.value); } catch {}
+  }
+  return {
+    players: players.map((p) => {
+      const o = { id: p.id, nick: p.nick, rb: p.rb, age: p.age, photo: p.photo, team: p.team_id };
+      if (admin) Object.assign(o, { email: p.email, phone: p.phone, confirmed: !!p.confirmed, created: p.created_at });
+      return o;
+    }),
+    teams,
+    content,
+  };
+}
+
+// ---------- team helpers ----------
+
+function newCode() {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const b = crypto.getRandomValues(new Uint8Array(6));
+  return "RGF" + Array.from(b, (x) => abc[x % abc.length]).join("").slice(0, 4);
+}
+
+// Puts a player into a team if there is room. Returns false when the team is full.
+async function addToTeam(env, playerId, teamId) {
+  const r = await env.DB.prepare(
+    `UPDATE players SET team_id = ?1, joined_at = datetime('now')
+     WHERE id = ?2 AND team_id IS NULL
+       AND (SELECT COUNT(*) FROM players WHERE team_id = ?1) < ${MAX_TEAM}`
+  ).bind(teamId, playerId).run();
+  return r.meta.changes === 1;
+}
+
+// Takes a player out of their team; hands captaincy on or removes an empty team.
+async function leaveTeam(env, playerId) {
+  const p = await env.DB.prepare("SELECT team_id FROM players WHERE id = ?").bind(playerId).first();
+  if (!p || p.team_id == null) return;
+  const teamId = p.team_id;
+  await env.DB.prepare("UPDATE players SET team_id = NULL, joined_at = NULL WHERE id = ?").bind(playerId).run();
+  const next = await env.DB.prepare("SELECT id FROM players WHERE team_id = ? ORDER BY joined_at, id LIMIT 1").bind(teamId).first();
+  if (!next) await env.DB.prepare("DELETE FROM teams WHERE id = ?").bind(teamId).run();
+  else await env.DB.prepare("UPDATE teams SET cap = ?1 WHERE id = ?2 AND cap = ?3").bind(next.id, teamId, playerId).run();
+}
+
+// ---------- images ----------
+
+async function saveImage(env, dataUrl, folder) {
+  const m = /^data:(image\/(jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ""));
+  if (!m) fail(400, "bad_image");
+  const bin = Uint8Array.from(atob(m[3]), (c) => c.charCodeAt(0));
+  if (bin.length > MAX_IMAGE) fail(413, "image_too_large");
+  const ext = m[2] === "jpeg" ? "jpg" : m[2];
+  const key = `${folder}/${crypto.randomUUID()}.${ext}`;
+  await env.IMAGES.put(key, bin, { httpMetadata: { contentType: m[1] } });
+  return "/img/" + key;
+}
+
+async function deleteImage(env, url) {
+  if (typeof url === "string" && url.startsWith("/img/")) await env.IMAGES.delete(url.slice(5));
+}
+
+async function image(env, url) {
+  const key = decodeURIComponent(url.pathname.slice(5));
+  if (!/^[a-z]+\/[0-9a-f-]+\.(jpg|png|webp|gif)$/.test(key)) return new Response("Not found", { status: 404 });
+  const obj = await env.IMAGES.get(key);
+  if (!obj) return new Response("Not found", { status: 404 });
+  const h = new Headers();
+  obj.writeHttpMetadata(h);
+  h.set("cache-control", "public, max-age=31536000, immutable");
+  return new Response(obj.body, { headers: h });
+}
+
+// ---------- notifications ----------
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+async function notify(env, origin, p) {
+  const lines = [
+    `Nickname: ${p.nick}`,
+    `Roblox: ${p.rb}`,
+    `Age group: ${p.age}`,
+    `Parent email: ${p.email}`,
+    `Parent phone / contact: ${p.phone}`,
+    `Player #${p.id}`,
+  ];
+  const jobs = [];
+  if (env.TG_BOT_TOKEN && env.TG_CHAT_ID) {
+    const text = "🎮 <b>New R GAME FEST registration</b>\n\n" +
+      lines.map(esc).join("\n") +
+      `\n\nPlease call the parent to confirm, then mark the player as confirmed in the admin panel: ${esc(origin)}/#admin`;
+    jobs.push(fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text, parse_mode: "HTML", disable_web_page_preview: true }),
+    }).then(async (r) => { if (!r.ok) console.error("telegram", r.status, await r.text()); }));
+  }
+  if (env.EMAIL && env.NOTIFY_EMAIL_FROM && env.NOTIFY_EMAIL_TO) {
+    jobs.push(sendEmail(env, `New registration: ${p.nick}`,
+      "New R GAME FEST registration\n\n" + lines.join("\n") +
+      `\n\nPlease call the parent to confirm, then mark the player as confirmed in the admin panel: ${origin}/#admin\n`)
+      .catch((e) => console.error("email", e)));
+  }
+  await Promise.all(jobs);
+}
+
+async function sendEmail(env, subject, text) {
+  const { EmailMessage } = await import("cloudflare:email");
+  const b64 = (s) => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
+  const domain = env.NOTIFY_EMAIL_FROM.split("@")[1];
+  const raw = [
+    `From: R GAME FEST <${env.NOTIFY_EMAIL_FROM}>`,
+    `To: ${env.NOTIFY_EMAIL_TO}`,
+    `Subject: =?UTF-8?B?${b64(subject)}?=`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${crypto.randomUUID()}@${domain}>`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+    "",
+    b64(text).replace(/.{76}/g, "$&\r\n"),
+  ].join("\r\n");
+  await env.EMAIL.send(new EmailMessage(env.NOTIFY_EMAIL_FROM, env.NOTIFY_EMAIL_TO, raw));
+}
+
+// ---------- routes ----------
+
+async function api(req, env, ctx, url) {
+  const path = url.pathname.slice(4); // after /api
+  const M = req.method;
+
+  if (path === "/state" && M === "GET") {
+    const admin = await isAdmin(req, env);
+    const s = await state(env, admin);
+    const me = await playerByToken(env, req.headers.get("x-player-token"));
+    return json({ ...s, me: me ? me.id : null, admin });
+  }
+
+  if (path === "/register" && M === "POST") {
+    const b = await body(req);
+    if (b.website) return json({ ok: true }); // honeypot: bots fill hidden fields
+    const p = {
+      nick: str(b.nick, 20), rb: str(b.rb, 30), age: str(b.age, 20),
+      email: str(b.email, 120), phone: str(b.phone, 60),
+    };
+    if (!p.nick || !p.rb || !p.email || !p.phone) fail(400, "need");
+    if (!AGES.includes(p.age)) fail(400, "need");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.email)) fail(400, "emerr");
+    if (b.consent !== true) fail(400, "consent");
+    const photo = b.photo ? await saveImage(env, b.photo, "players") : "";
+    const token = crypto.randomUUID() + crypto.randomUUID().replace(/-/g, "");
+    const r = await env.DB.prepare(
+      "INSERT INTO players (nick, rb, age, email, phone, photo, token) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id"
+    ).bind(p.nick, p.rb, p.age, p.email, p.phone, photo, token).first();
+    p.id = r.id;
+    ctx.waitUntil(notify(env, url.origin, p));
+    return json({ id: r.id, token });
+  }
+
+  if (path === "/teams" && M === "POST") {
+    const me = await requirePlayer(req, env);
+    if (me.team_id != null) fail(409, "e3");
+    const name = str((await body(req)).name, 24);
+    if (!name) fail(400, "need");
+    let team;
+    for (let i = 0; i < 5 && !team; i++) {
+      team = await env.DB.prepare("INSERT OR IGNORE INTO teams (name, cap, code) VALUES (?, ?, ?) RETURNING id")
+        .bind(name, me.id, newCode()).first();
+    }
+    if (!team) fail(500, "server_error");
+    if (!(await addToTeam(env, me.id, team.id))) {
+      await env.DB.prepare("DELETE FROM teams WHERE id = ?").bind(team.id).run();
+      fail(409, "e3");
+    }
+    return json({ id: team.id });
+  }
+
+  if (path === "/teams/join" && M === "POST") {
+    const me = await requirePlayer(req, env);
+    const b = await body(req);
+    const team = b.code
+      ? await env.DB.prepare("SELECT id FROM teams WHERE code = ?").bind(str(b.code, 12).toUpperCase()).first()
+      : await env.DB.prepare("SELECT id FROM teams WHERE id = ?").bind(+b.id || 0).first();
+    if (!team) fail(404, "e4");
+    if (me.team_id != null) fail(409, "e2");
+    if (!(await addToTeam(env, me.id, team.id))) fail(409, "e5");
+    return json({ id: team.id });
+  }
+
+  // ----- admin -----
+
+  if (path === "/admin/login" && M === "POST") {
+    await requireAdmin(req, env);
+    return json({ ok: true });
+  }
+
+  if (path.startsWith("/admin/")) {
+    await requireAdmin(req, env);
+
+    if (path === "/admin/content" && M === "PUT") {
+      const b = await body(req);
+      if (!CONTENT_KEYS.includes(b.key)) fail(400, "bad_key");
+      if (b.value == null || b.value === "") {
+        await env.DB.prepare("DELETE FROM content WHERE key = ?").bind(b.key).run();
+      } else {
+        const v = JSON.stringify(b.value);
+        if (v.length > MAX_CONTENT) fail(413, "too_large");
+        await env.DB.prepare("INSERT INTO content (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
+          .bind(b.key, v).run();
+      }
+      return json({ ok: true });
+    }
+
+    if (path === "/admin/upload" && M === "POST") {
+      const b = await body(req);
+      return json({ url: await saveImage(env, b.data, "site") });
+    }
+
+    if (path === "/admin/image" && M === "DELETE") {
+      const b = await body(req);
+      if (typeof b.url === "string" && b.url.startsWith("/img/site/")) await deleteImage(env, b.url);
+      return json({ ok: true });
+    }
+
+    const pm = /^\/admin\/players\/(\d+)(?:\/(\w+))?$/.exec(path);
+    if (pm) {
+      const id = +pm[1], action = pm[2] || "";
+      const p = await env.DB.prepare("SELECT * FROM players WHERE id = ?").bind(id).first();
+      if (!p) fail(404, "not_found");
+      if (!action && M === "DELETE") {
+        await leaveTeam(env, id);
+        await env.DB.prepare("DELETE FROM players WHERE id = ?").bind(id).run();
+        await deleteImage(env, p.photo);
+        return json({ ok: true });
+      }
+      if (action === "team" && M === "POST") {
+        const to = (await body(req)).team;
+        if (to === p.team_id) return json({ ok: true });
+        await leaveTeam(env, id);
+        if (to != null && to !== "") {
+          const t = await env.DB.prepare("SELECT id FROM teams WHERE id = ?").bind(+to).first();
+          if (!t) fail(404, "e4");
+          if (!(await addToTeam(env, id, t.id))) fail(409, "e5");
+        }
+        return json({ ok: true });
+      }
+      if (action === "photo" && M === "DELETE") {
+        await env.DB.prepare("UPDATE players SET photo = '' WHERE id = ?").bind(id).run();
+        await deleteImage(env, p.photo);
+        return json({ ok: true });
+      }
+      if (action === "confirm" && M === "POST") {
+        const on = (await body(req)).confirmed ? 1 : 0;
+        await env.DB.prepare("UPDATE players SET confirmed = ? WHERE id = ?").bind(on, id).run();
+        return json({ ok: true });
+      }
+    }
+
+    const tm = /^\/admin\/teams\/(\d+)$/.exec(path);
+    if (tm && M === "DELETE") {
+      const id = +tm[1];
+      await env.DB.batch([
+        env.DB.prepare("UPDATE players SET team_id = NULL, joined_at = NULL WHERE team_id = ?").bind(id),
+        env.DB.prepare("DELETE FROM teams WHERE id = ?").bind(id),
+      ]);
+      return json({ ok: true });
+    }
+  }
+
+  return json({ error: "not_found" }, 404);
+}

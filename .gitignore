@@ -18,3 +18,8 @@ Thumbs.db
 
 # Node (in case tooling is added later)
 node_modules/
+
+# Cloudflare / wrangler
+.wrangler/
+.dev.vars
+.dev.vars.*

@@ -3,7 +3,7 @@
 Cyprus Kids Gaming & Game Creation Festival — registration and team-finder site.
 
 Runs on Cloudflare: one Worker serves the site (`public/`) and the API (`src/worker.js`),
-with a D1 database for players, teams and site content, and an R2 bucket for images.
+with a D1 database for players, teams and site content, and Workers KV for images.
 
 ## Layout
 
@@ -32,7 +32,7 @@ Open http://localhost:8787. The admin panel is at `/#admin` (or tap the logo 5 t
 ```bash
 npx wrangler login
 npx wrangler d1 create r-game-fest      # put the printed database_id into wrangler.jsonc
-npx wrangler r2 bucket create r-game-fest-images
+npx wrangler kv namespace create r-game-fest-images  # put the id into wrangler.jsonc
 npm run db:remote
 npx wrangler secret put ADMIN_PASSWORD
 npm run deploy

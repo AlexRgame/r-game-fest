@@ -13,11 +13,11 @@
       "binding": "DB",
       "database_name": "r-game-fest",
       // Filled in by `wrangler d1 create r-game-fest` on first deploy
-      "database_id": "00000000-0000-0000-0000-000000000000"
+      "database_id": "85c64e66-a3ef-4e0c-afde-84b131ca6694"
     }
   ],
-  "r2_buckets": [
-    { "binding": "IMAGES", "bucket_name": "r-game-fest-images" }
+  "kv_namespaces": [
+    { "binding": "IMAGES", "id": "7a5619d328be4e569cefd7bb7048c528" }
   ],
   "observability": { "enabled": true }
   // Email notifications (optional, needs the domain on Cloudflare with Email Routing):

@@ -1,6 +1,6 @@
 // R GAME FEST — Cloudflare Worker: API + images. Static site files come from ./public.
 //
-// Bindings (wrangler.jsonc): DB (D1), IMAGES (R2), ASSETS (static files),
+// Bindings (wrangler.jsonc): DB (D1), IMAGES (KV), ASSETS (static files),
 // optional EMAIL (send_email).
 // Secrets: ADMIN_PASSWORD (required), TG_BOT_TOKEN + TG_CHAT_ID (optional),
 // vars: NOTIFY_EMAIL_FROM + NOTIFY_EMAIL_TO (optional, need EMAIL binding).
@@ -139,7 +139,7 @@ async function saveImage(env, dataUrl, folder) {
   if (bin.length > MAX_IMAGE) fail(413, "image_too_large");
   const ext = m[2] === "jpeg" ? "jpg" : m[2];
   const key = `${folder}/${crypto.randomUUID()}.${ext}`;
-  await env.IMAGES.put(key, bin, { httpMetadata: { contentType: m[1] } });
+  await env.IMAGES.put(key, bin, { metadata: { ct: m[1] } });
   return "/img/" + key;
 }
 
@@ -150,12 +150,11 @@ async function deleteImage(env, url) {
 async function image(env, url) {
   const key = decodeURIComponent(url.pathname.slice(5));
   if (!/^[a-z]+\/[0-9a-f-]+\.(jpg|png|webp|gif)$/.test(key)) return new Response("Not found", { status: 404 });
-  const obj = await env.IMAGES.get(key);
-  if (!obj) return new Response("Not found", { status: 404 });
-  const h = new Headers();
-  obj.writeHttpMetadata(h);
-  h.set("cache-control", "public, max-age=31536000, immutable");
-  return new Response(obj.body, { headers: h });
+  const { value, metadata } = await env.IMAGES.getWithMetadata(key, { type: "stream", cacheTtl: 86400 });
+  if (!value) return new Response("Not found", { status: 404 });
+  return new Response(value, {
+    headers: { "content-type": (metadata && metadata.ct) || "application/octet-stream", "cache-control": "public, max-age=31536000, immutable" },
+  });
 }
 
 // ---------- notifications ----------

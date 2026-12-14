@@ -63,7 +63,8 @@ li{margin:4px 0}
 img.av{object-fit:cover}.car{display:flex;align-items:flex-start;overflow-x:auto;scroll-snap-type:x mandatory;gap:10px;margin-bottom:12px}.car img{flex:none;width:100%;height:auto;scroll-snap-align:center;border-radius:18px;display:block}.lgi{height:34px;max-width:130px;object-fit:contain}
 .lgo{min-width:0;white-space:nowrap}
 .row>span{min-width:0;overflow-wrap:anywhere}
-.row>button,.slot>button{flex-shrink:0}
+.row>button[style*="width:auto"],.slot>button{flex-shrink:0}
+.row>.btn:not([style*="width:auto"]){flex:1 1 0;min-width:0}
 @media(max-width:360px){.lang button{padding:6px 8px;font-size:13px}.lgo{font-size:15px;gap:6px}.lgi{max-width:90px;height:30px}}
 </style></head><body><div class="w" id="app"></div>
 <script>

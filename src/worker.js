@@ -7,7 +7,7 @@
 // vars: NOTIFY_EMAIL_FROM + NOTIFY_EMAIL_TO (optional, need EMAIL binding).
 
 const AGES = ["6–8", "9–13"];
-const CONTENT_KEYS = ["banner", "bt", "logo", "tg", "start", "an", "abn", "intro", "events", "rules"];
+const CONTENT_KEYS = ["banner", "bt", "logo", "tg", "ig", "wa", "start", "an", "abn", "intro", "events", "rules"];
 const MAX_TEAM = 4;
 const MAX_TEAM_INVITES = 12; // pending invitations one team may have at once
 const MAX_IMAGE = 3 * 1024 * 1024;

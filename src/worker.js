@@ -232,14 +232,18 @@ function regLines(p) {
 }
 const CALL_TEXT = "Позвоните родителю, чтобы подтвердить регистрацию, и отметьте участника «Подтверждён» в админке:";
 
+async function tgSendReg(env, origin, p, chat, title) {
+  const text = `🎮 <b>${title} — R GAME FEST</b>\n\n` +
+    regLines(p).map(esc).join("\n") + `\n\n${CALL_TEXT} ${esc(origin)}/#admin`;
+  await tg(env, "sendMessage", { chat_id: chat.id, text, parse_mode: "HTML", disable_web_page_preview: true });
+}
+
 async function notify(env, origin, p) {
   const lines = regLines(p);
   const jobs = [];
   const chat = env.TG_BOT_TOKEN ? await tgChatOrAuto(env) : null;
   if (chat) {
-    const text = "🎮 <b>Новая регистрация — R GAME FEST</b>\n\n" +
-      lines.map(esc).join("\n") + `\n\n${CALL_TEXT} ${esc(origin)}/#admin`;
-    jobs.push(tg(env, "sendMessage", { chat_id: chat.id, text, parse_mode: "HTML", disable_web_page_preview: true })
+    jobs.push(tgSendReg(env, origin, p, chat, "Новая регистрация")
       .catch((e) => console.error("telegram", e.message)));
   }
   if (env.EMAIL && env.NOTIFY_EMAIL_FROM && env.NOTIFY_EMAIL_TO) {
@@ -433,6 +437,20 @@ async function api(req, env, ctx, url) {
         await deleteImage(env, p.photo);
         return json({ ok: true });
       }
+      if (action === "notify" && M === "POST") {
+        if (!env.TG_BOT_TOKEN) fail(400, "tg_no_token");
+        const p = await env.DB.prepare("SELECT * FROM players WHERE id = ?").bind(id).first();
+        if (!p) fail(404, "not_found");
+        const chat = await tgChatOrAuto(env);
+        if (!chat) fail(400, "tg_no_chat");
+        try {
+          await tgSendReg(env, url.origin, p, chat, p.confirmed ? "Заявка (уже подтверждена)" : "Заявка");
+        } catch (e) {
+          return json({ error: "tg_send", detail: e.message }, 400);
+        }
+        return json({ ok: true });
+      }
+
       if (action === "confirm" && M === "POST") {
         const on = (await body(req)).confirmed ? 1 : 0;
         await env.DB.prepare("UPDATE players SET confirmed = ? WHERE id = ?").bind(on, id).run();

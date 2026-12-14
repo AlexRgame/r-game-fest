@@ -189,6 +189,32 @@ async function tgChat(env) {
   try { return r ? JSON.parse(r.value) : null; } catch { return null; }
 }
 
+// Groups the bot was added to or got a command in (Telegram keeps updates for 24 hours).
+async function tgFindChats(env) {
+  const ups = await tg(env, "getUpdates", { allowed_updates: ["message", "my_chat_member", "channel_post"] });
+  const seen = new Map();
+  for (const u of ups) {
+    const c = (u.message || u.my_chat_member || u.channel_post || {}).chat;
+    if (c && c.type !== "private") seen.set(String(c.id), { id: String(c.id), title: c.title || "", type: c.type });
+  }
+  return [...seen.values()];
+}
+
+async function tgSaveChat(env, chat) {
+  await env.DB.prepare("INSERT INTO content (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
+    .bind(TG_CHAT_KEY, JSON.stringify({ id: chat.id, title: chat.title })).run();
+}
+
+// The saved chat; when none is saved and the bot is in exactly one group, that group is chosen.
+async function tgChatOrAuto(env) {
+  const chat = await tgChat(env);
+  if (chat) return chat;
+  const chats = await tgFindChats(env).catch(() => []);
+  if (chats.length !== 1) return null;
+  await tgSaveChat(env, chats[0]);
+  return chats[0];
+}
+
 function regLines(p) {
   return [
     `👤 Ник: ${p.nick}`,
@@ -204,7 +230,8 @@ const CALL_TEXT = "Позвоните родителю, чтобы подтве�
 async function notify(env, origin, p) {
   const lines = regLines(p);
   const jobs = [];
-  const chat = env.TG_BOT_TOKEN ? await tgChat(env) : null;
+  const chat = env.TG_BOT_TOKEN ? await tgChatOrAuto(env) : null;
+  if (env.TG_BOT_TOKEN && !chat) console.error("telegram: no chat chosen and the bot is not in exactly one group");
   if (chat) {
     const text = "🎮 <b>Новая регистрация — R GAME FEST</b>\n\n" +
       lines.map(esc).join("\n") + `\n\n${CALL_TEXT} ${esc(origin)}/#admin`;
@@ -251,14 +278,7 @@ async function api(req, env, ctx, url) {
     try {
       const me = await tg(env, "getMe");
       out.bot = me.username;
-      // Telegram keeps updates for 24 hours: the chats the bot was added to or got a command in.
-      const ups = await tg(env, "getUpdates", { allowed_updates: ["message", "my_chat_member", "channel_post"] });
-      const seen = new Map();
-      for (const u of ups) {
-        const c = (u.message || u.my_chat_member || u.channel_post || {}).chat;
-        if (c && c.type !== "private") seen.set(String(c.id), { id: String(c.id), title: c.title || "", type: c.type });
-      }
-      out.chats = [...seen.values()];
+      out.chats = await tgFindChats(env);
     } catch (e) {
       out.error = e.message;
     }
@@ -284,8 +304,7 @@ async function api(req, env, ctx, url) {
       return json({ error: "tg_send", detail: e.message }, 400);
     }
     if (b.chat && !chat.fixed) {
-      await env.DB.prepare("INSERT INTO content (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
-        .bind(TG_CHAT_KEY, JSON.stringify(chat)).run();
+      await tgSaveChat(env, chat);
     }
     return json({ ok: true, chat });
   }

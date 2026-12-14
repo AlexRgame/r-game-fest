@@ -30,3 +30,13 @@ CREATE TABLE IF NOT EXISTS content (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Team invitations: a captain invites a player without a team; the player accepts or declines.
+CREATE TABLE IF NOT EXISTS invites (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  team_id    INTEGER NOT NULL,
+  player_id  INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (team_id, player_id)
+);
+CREATE INDEX IF NOT EXISTS invites_player ON invites(player_id);

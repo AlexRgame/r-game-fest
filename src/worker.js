@@ -9,6 +9,7 @@
 const AGES = ["6–8", "9–13"];
 const CONTENT_KEYS = ["banner", "bt", "logo", "tg", "start", "an", "abn", "intro", "events", "rules"];
 const MAX_TEAM = 4;
+const MAX_TEAM_INVITES = 12; // pending invitations one team may have at once
 const MAX_IMAGE = 3 * 1024 * 1024;
 const MAX_CONTENT = 200 * 1024;
 const TG_CHAT_KEY = "_tg_chat"; // content rows starting with "_" are private settings
@@ -135,6 +136,20 @@ async function leaveTeam(env, playerId) {
   const next = await env.DB.prepare("SELECT id FROM players WHERE team_id = ? ORDER BY joined_at, id LIMIT 1").bind(teamId).first();
   if (!next) await env.DB.prepare("DELETE FROM teams WHERE id = ?").bind(teamId).run();
   else await env.DB.prepare("UPDATE teams SET cap = ?1 WHERE id = ?2 AND cap = ?3").bind(next.id, teamId, playerId).run();
+}
+
+// ---------- invitations ----------
+
+// Invitations that can still be accepted: the player has no team and the team exists and has room.
+const LIVE_INVITES = `
+  SELECT i.id, i.team_id AS team, i.player_id AS player, i.created_at AS created
+  FROM invites i
+  JOIN players p ON p.id = i.player_id AND p.team_id IS NULL
+  JOIN teams t ON t.id = i.team_id
+  WHERE (SELECT COUNT(*) FROM players WHERE team_id = i.team_id) < ${MAX_TEAM}`;
+
+async function cleanInvites(env) {
+  await env.DB.prepare(`DELETE FROM invites WHERE id NOT IN (SELECT id FROM (${LIVE_INVITES}))`).run();
 }
 
 // ---------- images ----------
@@ -321,7 +336,13 @@ async function api(req, env, ctx, url) {
     const admin = await isAdmin(req, env);
     const s = await state(env, admin);
     const me = await playerByToken(env, req.headers.get("x-player-token"));
-    return json({ ...s, me: me ? me.id : null, admin });
+    let invites = [];
+    if (me) {
+      // Only what this player needs: invitations to them, or sent by their team.
+      invites = (await env.DB.prepare(`SELECT * FROM (${LIVE_INVITES}) WHERE player = ?1 OR team = ?2 ORDER BY id`)
+        .bind(me.id, me.team_id ?? -1).all()).results;
+    }
+    return json({ ...s, me: me ? me.id : null, admin, invites });
   }
 
   if (path === "/register" && M === "POST") {
@@ -361,6 +382,46 @@ async function api(req, env, ctx, url) {
       fail(409, "e3");
     }
     return json({ id: team.id });
+  }
+
+  if (path === "/invites" && M === "POST") {
+    const me = await requirePlayer(req, env);
+    const team = me.team_id != null && await env.DB.prepare("SELECT * FROM teams WHERE id = ?").bind(me.team_id).first();
+    if (!team || team.cap !== me.id) fail(403, "inv_cap");
+    const pid = +(await body(req)).player || 0;
+    const target = await env.DB.prepare("SELECT id, team_id FROM players WHERE id = ?").bind(pid).first();
+    if (!target || target.id === me.id) fail(404, "e4");
+    if (target.team_id != null) fail(409, "inv_has_team");
+    const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM players WHERE team_id = ?").bind(team.id).first();
+    if (n.n >= MAX_TEAM) fail(409, "e5");
+    await cleanInvites(env);
+    const pending = await env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE team_id = ?").bind(team.id).first();
+    if (pending.n >= MAX_TEAM_INVITES) fail(429, "inv_many");
+    await env.DB.prepare("INSERT OR IGNORE INTO invites (team_id, player_id) VALUES (?, ?)").bind(team.id, pid).run();
+    return json({ ok: true });
+  }
+
+  const im = /^\/invites\/(\d+)(?:\/(accept))?$/.exec(path);
+  if (im) {
+    const me = await requirePlayer(req, env);
+    const inv = await env.DB.prepare(`SELECT * FROM (${LIVE_INVITES}) WHERE id = ?`).bind(+im[1]).first();
+    if (!inv) {
+      await cleanInvites(env);
+      fail(404, "inv_gone");
+    }
+    if (im[2] && M === "POST") {
+      if (inv.player !== me.id) fail(403, "inv_not_yours");
+      if (!(await addToTeam(env, me.id, inv.team))) fail(409, "e5");
+      await cleanInvites(env);
+      return json({ id: inv.team });
+    }
+    if (!im[2] && M === "DELETE") {
+      // The invited player declines, or the team's captain cancels.
+      const team = await env.DB.prepare("SELECT cap FROM teams WHERE id = ?").bind(inv.team).first();
+      if (inv.player !== me.id && !(team && team.cap === me.id)) fail(403, "inv_not_yours");
+      await env.DB.prepare("DELETE FROM invites WHERE id = ?").bind(inv.id).run();
+      return json({ ok: true });
+    }
   }
 
   if (path === "/teams/join" && M === "POST") {

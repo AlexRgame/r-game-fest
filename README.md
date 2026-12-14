@@ -40,12 +40,13 @@ npm run deploy
 
 ### Registration notifications (optional)
 
-Telegram — create a bot with @BotFather, add it to the admins' group, then:
-
-```bash
-npx wrangler secret put TG_BOT_TOKEN
-npx wrangler secret put TG_CHAT_ID
-```
+Telegram — create a bot with @BotFather, add it to the admins' group and send
+`/start@<bot username>` there. Set the bot token as the secret `TG_BOT_TOKEN`
+(Cloudflare dashboard → Workers → r-game-fest → Settings → Variables and secrets, or
+`npx wrangler secret put TG_BOT_TOKEN`). Then in the admin panel press
+**Telegram: find chat** and pick the group; the bot posts a check message there and
+every new registration from then on. The chosen chat is stored in D1 (content key
+`_tg_chat`, never sent to visitors). A `TG_CHAT_ID` secret, if set, overrides it.
 
 Email — once the domain is on Cloudflare with Email Routing enabled and the admin address
 verified, uncomment `send_email` and `vars` in `wrangler.jsonc` and deploy again.

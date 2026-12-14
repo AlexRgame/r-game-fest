@@ -2,7 +2,8 @@
 //
 // Bindings (wrangler.jsonc): DB (D1), IMAGES (KV), ASSETS (static files),
 // optional EMAIL (send_email).
-// Secrets: ADMIN_PASSWORD (required), TG_BOT_TOKEN + TG_CHAT_ID (optional),
+// Secrets: ADMIN_PASSWORD (required), TG_BOT_TOKEN (optional; the admin picks the chat in the
+// admin panel, or TG_CHAT_ID overrides it),
 // vars: NOTIFY_EMAIL_FROM + NOTIFY_EMAIL_TO (optional, need EMAIL binding).
 
 const AGES = ["6–8", "9–13"];
@@ -10,6 +11,7 @@ const CONTENT_KEYS = ["banner", "bt", "logo", "tg", "start", "an", "abn", "intro
 const MAX_TEAM = 4;
 const MAX_IMAGE = 3 * 1024 * 1024;
 const MAX_CONTENT = 200 * 1024;
+const TG_CHAT_KEY = "_tg_chat"; // content rows starting with "_" are private settings
 
 export default {
   async fetch(req, env, ctx) {
@@ -92,6 +94,7 @@ async function state(env, admin) {
   });
   const content = {};
   for (const r of ct.results) {
+    if (r.key.startsWith("_")) continue;
     try { content[r.key] = JSON.parse(r.value); } catch {}
   }
   return {
@@ -167,30 +170,50 @@ function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 }
 
-async function notify(env, origin, p) {
-  const lines = [
-    `Nickname: ${p.nick}`,
-    `Roblox: ${p.rb}`,
-    `Age group: ${p.age}`,
-    `Parent email: ${p.email}`,
-    `Parent phone / contact: ${p.phone}`,
-    `Player #${p.id}`,
+// Telegram Bot API call. TG_API is only for local tests with a fake Telegram.
+async function tg(env, method, payload) {
+  const base = env.TG_API || "https://api.telegram.org";
+  const r = await fetch(`${base}/bot${env.TG_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!d.ok) throw new Error(d.description || `telegram ${r.status}`);
+  return d.result;
+}
+
+async function tgChat(env) {
+  if (env.TG_CHAT_ID) return { id: String(env.TG_CHAT_ID), title: "", fixed: true };
+  const r = await env.DB.prepare("SELECT value FROM content WHERE key = ?").bind(TG_CHAT_KEY).first();
+  try { return r ? JSON.parse(r.value) : null; } catch { return null; }
+}
+
+function regLines(p) {
+  return [
+    `👤 Ник: ${p.nick}`,
+    `🎮 Roblox: ${p.rb}`,
+    `🎂 Возрастная группа: ${p.age}`,
+    `✉️ Email родителя: ${p.email}`,
+    `📞 Телефон родителя: ${p.phone}`,
+    `№ участника: ${p.id}`,
   ];
+}
+const CALL_TEXT = "Позвоните родителю, чтобы подтвердить регистрацию, и отметьте участника «Подтверждён» в админке:";
+
+async function notify(env, origin, p) {
+  const lines = regLines(p);
   const jobs = [];
-  if (env.TG_BOT_TOKEN && env.TG_CHAT_ID) {
-    const text = "🎮 <b>New R GAME FEST registration</b>\n\n" +
-      lines.map(esc).join("\n") +
-      `\n\nPlease call the parent to confirm, then mark the player as confirmed in the admin panel: ${esc(origin)}/#admin`;
-    jobs.push(fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text, parse_mode: "HTML", disable_web_page_preview: true }),
-    }).then(async (r) => { if (!r.ok) console.error("telegram", r.status, await r.text()); }));
+  const chat = env.TG_BOT_TOKEN ? await tgChat(env) : null;
+  if (chat) {
+    const text = "🎮 <b>Новая регистрация — R GAME FEST</b>\n\n" +
+      lines.map(esc).join("\n") + `\n\n${CALL_TEXT} ${esc(origin)}/#admin`;
+    jobs.push(tg(env, "sendMessage", { chat_id: chat.id, text, parse_mode: "HTML", disable_web_page_preview: true })
+      .catch((e) => console.error("telegram", e.message)));
   }
   if (env.EMAIL && env.NOTIFY_EMAIL_FROM && env.NOTIFY_EMAIL_TO) {
-    jobs.push(sendEmail(env, `New registration: ${p.nick}`,
-      "New R GAME FEST registration\n\n" + lines.join("\n") +
-      `\n\nPlease call the parent to confirm, then mark the player as confirmed in the admin panel: ${origin}/#admin\n`)
+    jobs.push(sendEmail(env, `Новая регистрация: ${p.nick}`,
+      "Новая регистрация — R GAME FEST\n\n" + lines.join("\n") + `\n\n${CALL_TEXT} ${origin}/#admin\n`)
       .catch((e) => console.error("email", e)));
   }
   await Promise.all(jobs);
@@ -220,6 +243,52 @@ async function sendEmail(env, subject, text) {
 async function api(req, env, ctx, url) {
   const path = url.pathname.slice(4); // after /api
   const M = req.method;
+
+  if (path === "/admin/telegram" && M === "GET") {
+    await requireAdmin(req, env);
+    const out = { token: !!env.TG_BOT_TOKEN, chat: await tgChat(env), chats: [] };
+    if (!out.token) return json(out);
+    try {
+      const me = await tg(env, "getMe");
+      out.bot = me.username;
+      // Telegram keeps updates for 24 hours: the chats the bot was added to or got a command in.
+      const ups = await tg(env, "getUpdates", { allowed_updates: ["message", "my_chat_member", "channel_post"] });
+      const seen = new Map();
+      for (const u of ups) {
+        const c = (u.message || u.my_chat_member || u.channel_post || {}).chat;
+        if (c && c.type !== "private") seen.set(String(c.id), { id: String(c.id), title: c.title || "", type: c.type });
+      }
+      out.chats = [...seen.values()];
+    } catch (e) {
+      out.error = e.message;
+    }
+    return json(out);
+  }
+
+  if (path === "/admin/telegram" && M === "POST") {
+    await requireAdmin(req, env);
+    if (!env.TG_BOT_TOKEN) fail(400, "tg_no_token");
+    const b = await body(req);
+    let chat = await tgChat(env);
+    if (b.chat) {
+      if (!/^-?\d{1,20}$/.test(String(b.chat.id))) fail(400, "need");
+      chat = { id: String(b.chat.id), title: str(b.chat.title, 120) };
+    }
+    if (!chat) fail(400, "tg_no_chat");
+    try {
+      await tg(env, "sendMessage", {
+        chat_id: chat.id,
+        text: "✅ Бот R GAME FEST подключён. Сюда будут приходить новые регистрации с сайта.",
+      });
+    } catch (e) {
+      return json({ error: "tg_send", detail: e.message }, 400);
+    }
+    if (b.chat && !chat.fixed) {
+      await env.DB.prepare("INSERT INTO content (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
+        .bind(TG_CHAT_KEY, JSON.stringify(chat)).run();
+    }
+    return json({ ok: true, chat });
+  }
 
   if (path === "/state" && M === "GET") {
     const admin = await isAdmin(req, env);

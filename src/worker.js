@@ -209,8 +209,13 @@ async function tgSaveChat(env, chat) {
 async function tgChatOrAuto(env) {
   const chat = await tgChat(env);
   if (chat) return chat;
-  const chats = await tgFindChats(env).catch(() => []);
-  if (chats.length !== 1) return null;
+  let chats;
+  try { chats = await tgFindChats(env); } catch (e) { console.error("telegram getUpdates:", e.message); return null; }
+  if (chats.length !== 1) {
+    const me = await tg(env, "getMe").catch(() => ({}));
+    console.error(`telegram: bot @${me.username} is in ${chats.length} groups (${chats.map((c) => c.title).join(", ")}); pick one in the admin panel`);
+    return null;
+  }
   await tgSaveChat(env, chats[0]);
   return chats[0];
 }
@@ -231,7 +236,6 @@ async function notify(env, origin, p) {
   const lines = regLines(p);
   const jobs = [];
   const chat = env.TG_BOT_TOKEN ? await tgChatOrAuto(env) : null;
-  if (env.TG_BOT_TOKEN && !chat) console.error("telegram: no chat chosen and the bot is not in exactly one group");
   if (chat) {
     const text = "🎮 <b>Новая регистрация — R GAME FEST</b>\n\n" +
       lines.map(esc).join("\n") + `\n\n${CALL_TEXT} ${esc(origin)}/#admin`;

@@ -6,7 +6,7 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*", "/img/*"]
+    "run_worker_first": ["/api/*", "/img/*", "/q/*"]
   },
   "d1_databases": [
     {

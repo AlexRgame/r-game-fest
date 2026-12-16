@@ -20,6 +20,7 @@ export default {
     try {
       if (url.pathname.startsWith("/api/")) return await api(req, env, ctx, url);
       if (url.pathname.startsWith("/img/") && req.method === "GET") return await image(env, url);
+      if (url.pathname.startsWith("/q/") && req.method === "GET") return await qrLink(env, url);
       return env.ASSETS.fetch(req);
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.message }, e.status);
@@ -531,4 +532,27 @@ async function api(req, env, ctx, url) {
   }
 
   return json({ error: "not_found" }, 404);
+}
+
+// Expiring short links for printed QR codes: /q/<code> redirects to the site until the date in
+// the private content row "_qr_<code>" = {"until":"<ISO time>","to":"/path"}; after that it
+// shows an "expired" page. Unknown codes count as expired.
+async function qrLink(env, url) {
+  const code = url.pathname.slice(3).replace(/\/+$/, "");
+  let link = null;
+  if (/^[\w-]{1,40}$/.test(code)) {
+    const r = await env.DB.prepare("SELECT value FROM content WHERE key = ?").bind("_qr_" + code).first();
+    try { link = r && JSON.parse(r.value); } catch { link = null; }
+  }
+  const until = link && Date.parse(link.until);
+  if (until && Date.now() <= until) {
+    const to = typeof link.to === "string" && link.to.startsWith("/") && !link.to.startsWith("//") ? link.to : "/";
+    return new Response(null, { status: 302, headers: { location: new URL(to, url).href, "cache-control": "no-store" } });
+  }
+  const html = `<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>R GAME FEST</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:#0e1030;color:#fff;text-align:center;padding:24px;box-sizing:border-box}
+.b{max-width:420px}.l{display:inline-grid;place-items:center;width:64px;height:64px;border-radius:18px;background:linear-gradient(135deg,#7b3cff,#33d6ff);font:italic 900 36px system-ui;margin-bottom:16px}
+h1{font-size:22px;margin:0 0 10px}p{color:#b8bce8;margin:6px 0;line-height:1.4}</style></head>
+<body><div class="b"><div class="l">R</div><h1>Срок действия QR-кода истёк</h1><p>This QR code has expired.</p><p>Ο κωδικός QR έχει λήξει.</p></div></body></html>`;
+  return new Response(html, { status: 410, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
